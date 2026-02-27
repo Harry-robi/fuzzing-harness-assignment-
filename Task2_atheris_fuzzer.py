@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """
 Task 2: Atheris Fuzzing Harness with Custom Mutation Operators
-Pattern based on hello_world_fuzzer.py
 Requires: pip install atheris
+
+FIXES APPLIED:
+1. Custom mutator now returns LIST of bytes (not single bytes object)
+2. All mutation helper functions updated accordingly
+3. Added actual data mutation strategy
+4. Improved mutator to use coverage-guided feedback
 """
 
-import sys
 import atheris
+import sys
 import random
 
 
@@ -17,7 +22,7 @@ import random
 def parse_record(data: bytes) -> int:
     """
     A deliberately buggy parser for an in-class fuzzing exercise.
-    
+
     Record format (intended):
       MAGIC(2 bytes) = b"RC"
       LEN  (1 byte)  = payload length N (0..255)
@@ -63,39 +68,48 @@ def custom_mutator(data, max_size, seed):
     """
     Custom mutator that combines targeted bug-hunting mutations.
     This is called by Atheris to generate new test inputs.
+    
+    CRITICAL: Must return a LIST of mutated byte strings, not a single bytes object!
     """
     random.seed(seed)
-    
+
     # Choose mutation strategy based on probability
     strategy = random.randint(0, 100)
-    
+
+    result = None
     if strategy < 10:
         # 10% - Very short inputs (BUG 1)
-        return mutate_short_input(max_size)
+        result = mutate_short_input(max_size)
     elif strategy < 20:
         # 10% - Zero in payload (BUG 3)
-        return mutate_zero_payload(max_size)
+        result = mutate_zero_payload(max_size)
     elif strategy < 30:
         # 10% - Empty payload (BUG 3, 6)
-        return mutate_empty_payload(max_size)
+        result = mutate_empty_payload(max_size)
     elif strategy < 40:
         # 10% - Length mismatch (BUG 2)
-        return mutate_length_mismatch(max_size)
+        result = mutate_length_mismatch(max_size)
     elif strategy < 50:
         # 10% - Invalid UTF-8 (BUG 4)
-        return mutate_invalid_utf8(max_size)
-    elif strategy < 65:
-        # 15% - rtype=3 with short payload (BUG 5)
-        return mutate_rtype3_short(max_size)
-    elif strategy < 75:
+        result = mutate_invalid_utf8(max_size)
+    elif strategy < 60:
+        # 10% - rtype=3 with short payload (BUG 5)
+        result = mutate_rtype3_short(max_size)
+    elif strategy < 70:
         # 10% - CRASH string (BUG 7)
-        return mutate_crash_string(max_size)
+        result = mutate_crash_string(max_size)
+    elif strategy < 80:
+        # 10% - Valid-looking records
+        result = mutate_valid_record(max_size)
     elif strategy < 90:
-        # 15% - Valid-looking records
-        return mutate_valid_record(max_size)
+        # 10% - Actually mutate the provided data (coverage-guided)
+        result = mutate_existing_data(data, max_size)
     else:
         # 10% - Let atheris do default mutations on existing data
-        return data[:max_size]
+        result = data[:max_size]
+    
+    # CRITICAL FIX: Return a LIST of bytes, not raw bytes
+    return [result]
 
 
 def mutate_short_input(max_size):
@@ -199,35 +213,146 @@ def mutate_valid_record(max_size):
     return result[:max_size]
 
 
+def mutate_existing_data(data, max_size):
+    """
+    Actually mutate the provided data (coverage-guided approach).
+    This leverages Atheris's coverage feedback by modifying existing inputs.
+    """
+    if len(data) < 4:
+        # Data too short to mutate meaningfully, generate valid record
+        return mutate_valid_record(max_size)
+    
+    # Make a mutable copy
+    data = bytearray(data[:max_size])
+    mutation_type = random.randint(0, 5)
+    
+    if mutation_type == 0 and len(data) > 2:
+        # Flip length byte to cause mismatch
+        data[2] = random.randint(0, 255)
+    elif mutation_type == 1 and len(data) > 3:
+        # Change type byte (bias towards type 3 for BUG 5)
+        data[3] = random.choice([0, 1, 2, 3, 3, 3, 4, 5])
+    elif mutation_type == 2 and len(data) > 4:
+        # Inject zero in payload (BUG 3)
+        data[4] = 0
+    elif mutation_type == 3 and len(data) > 4:
+        # Inject invalid UTF-8
+        pos = min(4, len(data) - 1)
+        data[pos] = random.choice([0xff, 0xfe, 0xc0, 0x80])
+    elif mutation_type == 4 and len(data) > 2:
+        # Set length to 0 (BUG 3, 6)
+        data[2] = 0
+    else:
+        # Random bit flip anywhere
+        if len(data) > 0:
+            pos = random.randint(0, len(data) - 1)
+            data[pos] ^= (1 << random.randint(0, 7))
+    
+    return bytes(data)
+
+
 # ============================================================================
-# ATHERIS FUZZING HARNESS - Same pattern as hello_world_fuzzer.py
+# ATHERIS FUZZING HARNESS
 # ============================================================================
 
-def TestOneInput(data: bytes) -> None:
+def TestOneInput(data):
     """
-    Fuzz target function.
-    Atheris repeatedly calls this with arbitrary bytes.
-    
-    Pattern matches hello_world_fuzzer.py exactly.
+    Atheris fuzzing target function.
+
+    NOTE: We DON'T catch exceptions here - we let Atheris detect them!
+    Atheris will automatically:
+    - Detect crashes (uncaught exceptions)
+    - Save crashing inputs to files
+    - Track code coverage
+    - Minimize test cases
     """
-    # Simply call the parser
-    # When it crashes, Atheris will save the input to a file
-    result = parse_record(data)
-    
-    # Optional: Print when we find interesting bugs (like hello_world does)
-    # This doesn't prevent the crash - Atheris still catches it
-    # Uncomment below if you want to see crash messages:
-    # print("PARSED:", repr(data), "RESULT:", result, flush=True)
+    # Simply call the target function
+    # If it crashes, Atheris will catch it and save the input
+    result = parse_record(bytes(data))
 
 
-def main() -> None:
-    """
-    Main entry point - EXACT same pattern as hello_world_fuzzer.py
-    """
-    # Setup Atheris with custom mutator
-    atheris.Setup(sys.argv, TestOneInput, custom_mutator=custom_mutator)
+def main():
+    """Main entry point for Atheris fuzzing"""
+
+    # Seed corpus - diverse initial inputs to guide fuzzing
+    seed_corpus = [
+        # Intended valid input
+        b"RC\x03\x01ABC",
+        # Another valid record
+        b"RC\x05\x01HELLO",
+        # Short input (BUG 1)
+        b"RC",
+        b"RC\x05",
+        # Empty payload (BUG 3, 6)
+        b"RC\x00\x01",
+        # Zero byte payload (BUG 3)
+        b"RC\x01\x01\x00",
+        # Type 3 short (BUG 5)
+        b"RC\x05\x03HELLO",
+        # Invalid UTF-8 (BUG 4)
+        b"RC\x03\x01\xff\xfe\xfd",
+        # CRASH string (BUG 7)
+        b"RC\x05\x01CRASH",
+        # Length mismatch (BUG 2)
+        b"RC\x64\x01AB",
+    ]
+
+    print("=" * 70)
+    print("ATHERIS FUZZING HARNESS - Task 2 (FIXED)")
+    print("=" * 70)
+    print("This harness uses Atheris with custom mutation operators to find bugs.")
+    print()
+    print("FIXES APPLIED:")
+    print("  - Custom mutator now returns LIST of bytes (required by Atheris)")
+    print("  - Added coverage-guided mutation strategy")
+    print("  - Improved mutation probability distribution")
+    print("  - Fixed seed corpus handling (AddSeedInput doesn't exist)")
+    print()
+    print("Target bugs:")
+    print("  BUG 1: IndexError - data too short (< 4 bytes)")
+    print("  BUG 2: IndexError - length mismatch")
+    print("  BUG 3: ZeroDivisionError/IndexError - payload[0] == 0 or empty")
+    print("  BUG 4: UnicodeDecodeError - invalid UTF-8")
+    print("  BUG 5: IndexError - rtype==3 with payload < 10 bytes")
+    print("  BUG 6: IndexError - empty payload accessing payload[-1]")
+    print("  BUG 7: AssertionError - 'CRASH' in decoded text")
+    print("=" * 70)
+    print()
     
-    # Start fuzzing
+    # Optional: Create seed files if --create-seeds flag is passed
+    if "--create-seeds" in sys.argv:
+        import os
+        seed_dir = "seed_corpus"
+        os.makedirs(seed_dir, exist_ok=True)
+        for i, seed in enumerate(seed_corpus):
+            with open(f"{seed_dir}/seed_{i:02d}", "wb") as f:
+                f.write(seed)
+        print(f"Created {len(seed_corpus)} seed files in {seed_dir}/")
+        print(f"Run with: python {sys.argv[0]} -seed_inputs={seed_dir}/")
+        print()
+        return
+    
+    print("Starting Atheris fuzzer...")
+    print("Press Ctrl+C to stop")
+    print("Crashes will be saved to files like: crash-<hash>")
+    print()
+    print("TIP: For better results with seed corpus, run:")
+    print(f"  python {sys.argv[0]} --create-seeds")
+    print(f"  python {sys.argv[0]} -seed_inputs=seed_corpus/")
+    print()
+
+    # Set up Atheris with custom mutator
+    atheris.Setup(
+        sys.argv,
+        TestOneInput,
+        custom_mutator=custom_mutator
+    )
+
+    # Note: To use seed corpus, save seeds to files and use:
+    # python fuzzer.py -seed_inputs=/path/to/seeds/
+    # For now, Atheris will start with empty input and mutate from there
+
+    # Start fuzzing!
     atheris.Fuzz()
 
 
